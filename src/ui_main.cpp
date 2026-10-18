@@ -284,8 +284,29 @@ void save_expansion()
 	g_settings.collapsed = c;
 }
 
+// The channel list's scroll position, kept across rebuilds: refilling the store moves
+// the view, and gateway events rebuild it while the user scrolls elsewhere.
+static double tree_scroll()
+{
+	return g_ui.tree ? gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(g_ui.tree))) : 0;
+}
+
+static void restore_tree_scroll(double v)
+{
+	if (!g_ui.tree)
+		return;
+	auto *pv = new double(v);
+	// after the rebuilt rows are measured, or the value gets clamped to the old height
+	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, [](gpointer d) -> gboolean {
+		GtkAdjustment *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(g_ui.tree));
+		gtk_adjustment_set_value(a, *static_cast<double *>(d));
+		return G_SOURCE_REMOVE;
+	}, pv, [](gpointer d) { delete static_cast<double *>(d); });
+}
+
 void rebuild_tree()
 {
+	double scroll = tree_scroll();
 	g_building = true;
 	for (auto &[id, r] : g_rows)
 		gtk_tree_row_reference_free(r);
@@ -328,6 +349,9 @@ void rebuild_tree()
 			add_guild_row(nullptr, gid);
 	restore_expansion();
 	g_building = false;
+	if (ChatView *v = ui_current_view())
+		ui_select_in_tree(v->channel_id(), false);
+	restore_tree_scroll(scroll);
 }
 
 void update_channel_row(Snowflake cid)
@@ -554,6 +578,24 @@ void update_me_label()
 	if (!g_store.me.username.empty() && g_store.me.username != g_store.me.display())
 		m += " <span size='small' foreground='" + std::string(kDimC) + "'>" + esc(g_store.me.username) + "</span>";
 	gtk_label_set_markup(GTK_LABEL(g_ui.me_label), m.c_str());
+	// Own avatar, left of the name (READY can arrive after the panel is built).
+	static std::string shown;
+	std::string url = g_store.me.id ? avatar_url(g_store.me, 64) : "";
+	if (g_ui.me_avatar && url != shown) {
+		shown = url;
+		GList *old = gtk_container_get_children(GTK_CONTAINER(g_ui.me_avatar));
+		for (GList *l = old; l; l = l->next)
+			gtk_widget_destroy(GTK_WIDGET(l->data));
+		g_list_free(old);
+		if (!url.empty()) {
+			MediaOpts o;
+			o.max_w = o.max_h = S(26);
+			o.disk_cache = true;
+			o.circle = true;
+			gtk_container_add(GTK_CONTAINER(g_ui.me_avatar), media_widget(media_get(url, o), S(26), S(26)));
+			gtk_widget_show_all(g_ui.me_avatar);
+		}
+	}
 }
 
 GtkWidget *build_voice_panel()
@@ -572,6 +614,10 @@ GtkWidget *build_voice_panel()
 	gtk_box_pack_start(GTK_BOX(box), g_ui.voice_label, FALSE, FALSE, 0);
 
 	GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, S(2));
+	g_ui.me_avatar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_widget_set_valign(g_ui.me_avatar, GTK_ALIGN_CENTER);
+	gtk_widget_set_margin_end(g_ui.me_avatar, S(4));
+	gtk_box_pack_start(GTK_BOX(row), g_ui.me_avatar, FALSE, FALSE, 0);
 	g_ui.me_label = gtk_label_new("");
 	gtk_label_set_xalign(GTK_LABEL(g_ui.me_label), 0);
 	gtk_label_set_ellipsize(GTK_LABEL(g_ui.me_label), PANGO_ELLIPSIZE_END);
@@ -766,8 +812,10 @@ void apply_css()
 	snprintf(css, sizeof css,
 		"window, .sidebar, treeview.view { background-color: #2b2d31; color: #dbdee1; }"
 		"treeview.view:selected { background-color: #404249; color: #ffffff; }"
+		"treeview.view:hover:not(:selected) { background-color: #35373c; color: #ffffff; }"
 		"treeview.view { padding: %dpx 0; }"
 		"textview.chat-log, textview.chat-log text { background-color: #313338; color: #dbdee1; }"
+		"textview.chat-log text selection, textview.composer text selection { background-color: #4752c4; color: #ffffff; }"
 		".chat-header { background-color: #313338; padding: %dpx %dpx; }"
 		".composer-row { background-color: #313338; padding: %dpx %dpx %dpx %dpx; }"
 		"textview.composer, textview.composer text { background-color: #383a40; color: #dbdee1; }"
@@ -1102,16 +1150,18 @@ void ui_update_title()
 	gtk_window_set_title(GTK_WINDOW(g_ui.window), t.c_str());
 }
 
-void ui_select_in_tree(Snowflake cid)
+void ui_select_in_tree(Snowflake cid, bool reveal)
 {
 	GtkTreeIter it;
 	auto r = g_rows.find(cid);
 	if (r == g_rows.end() || !row_iter(r->second, &it))
 		return;
 	GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(g_ui.tree_store), &it);
-	gtk_tree_view_expand_to_path(GTK_TREE_VIEW(g_ui.tree), p);
+	if (reveal)
+		gtk_tree_view_expand_to_path(GTK_TREE_VIEW(g_ui.tree), p);
 	gtk_tree_selection_select_path(gtk_tree_view_get_selection(GTK_TREE_VIEW(g_ui.tree)), p);
-	gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(g_ui.tree), p, nullptr, FALSE, 0, 0);
+	if (reveal)
+		gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(g_ui.tree), p, nullptr, FALSE, 0, 0);
 	gtk_tree_path_free(p);
 }
 
@@ -1373,6 +1423,7 @@ void ui_guild_rebuild(Snowflake gid)
 		ui_tree_rebuild();
 		return;
 	}
+	double scroll = tree_scroll();
 	g_building = true;
 	fill_guild(&it, gid);
 	if (Guild *g = g_store.guild(gid))
@@ -1388,7 +1439,8 @@ void ui_guild_rebuild(Snowflake gid)
 	}
 	gtk_tree_path_free(p);
 	if (ChatView *v = ui_current_view())
-		ui_select_in_tree(v->channel_id());
+		ui_select_in_tree(v->channel_id(), false);
+	restore_tree_scroll(scroll);
 }
 
 void ui_channel_updated(Snowflake cid)

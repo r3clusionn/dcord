@@ -1,5 +1,5 @@
 // Debug command FIFO for automated UI tests: set DCORD_DEBUG_FIFO=/path and
-// write lines like "open <channel>", "send <text>", "voice <guild> <channel>".
+// write lines like "open <channel>", "send <text>", "voice <guild> <channel>", "shot <file.png>".
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -34,6 +34,16 @@ static void run_line(const std::string &line)
 		quick_switcher_show();
 	} else if (cmd == "expand") {
 		gtk_tree_view_expand_all(GTK_TREE_VIEW(g_ui.tree));
+	} else if (cmd == "shot") {
+		// The window as GTK draws it, into a PNG: works on another dwm tag (off screen)
+		// and at X depth 30, where an XGetImage capture can't.
+		int w = gtk_widget_get_allocated_width(g_ui.window), h = gtk_widget_get_allocated_height(g_ui.window);
+		cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+		cairo_t *cr = cairo_create(s);
+		gtk_widget_draw(g_ui.window, cr);
+		cairo_destroy(cr);
+		cairo_surface_write_to_png(s, arg.c_str());
+		cairo_surface_destroy(s);
 	} else if (cmd == "quit") {
 		gtk_main_quit();
 	} else if (ChatView *v = ui_current_view()) {

@@ -741,6 +741,15 @@ bool Store::remove_message(Snowflake channel_id, Snowflake id)
 	return true;
 }
 
+bool Store::mark_deleted(Snowflake channel_id, Snowflake id)
+{
+	MessagePtr m = find_message(channel_id, id);
+	if (!m || m->deleted)
+		return false;
+	m->deleted = true;
+	return true;
+}
+
 void Store::trim_messages(Snowflake keep_channel)
 {
 	// Keep at most 30 channels' worth of history; others are refetched on demand.

@@ -292,13 +292,14 @@ static void handle_dispatch(const std::string &t, json &d)
 	} else if (t == "MESSAGE_UPDATE") {
 		on_message_update(d);
 	} else if (t == "MESSAGE_DELETE") {
+		// Kept in the store and shown as deleted (Ripcord style); history refetches drop them.
 		Snowflake cid = jsf(d, "channel_id"), id = jsf(d, "id");
-		if (s.remove_message(cid, id))
+		if (s.mark_deleted(cid, id))
 			ui_message_deleted(cid, id);
 	} else if (t == "MESSAGE_DELETE_BULK") {
 		Snowflake cid = jsf(d, "channel_id");
 		for (auto &x : jget(d, "ids"))
-			if (s.remove_message(cid, sf_parse(x)))
+			if (s.mark_deleted(cid, sf_parse(x)))
 				ui_message_deleted(cid, sf_parse(x));
 	} else if (t == "MESSAGE_REACTION_ADD" || t == "MESSAGE_REACTION_REMOVE") {
 		MessagePtr m = s.find_message(jsf(d, "channel_id"), jsf(d, "message_id"));

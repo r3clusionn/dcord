@@ -30,6 +30,7 @@ struct MainUI {
 	GtkWidget *voice_label = nullptr;
 	GtkWidget *voice_mute = nullptr, *voice_deaf = nullptr;
 	GtkWidget *me_label = nullptr;
+	GtkWidget *me_avatar = nullptr;  // holds the avatar image (replaced when it changes)
 	GtkWidget *call_bar = nullptr;
 	GtkWidget *call_label = nullptr;
 	Snowflake call_channel = 0;
@@ -45,7 +46,9 @@ ChatView *ui_current_view();
 void ui_close_view(ChatView *v);
 void ui_update_tab_label(ChatView *v);
 void ui_update_title();
-void ui_select_in_tree(Snowflake cid);
+// reveal: expand its parents and scroll to it (the user switched to it); otherwise
+// only mark it selected, so a rebuild leaves the user's collapsed rows and scroll alone.
+void ui_select_in_tree(Snowflake cid, bool reveal = true);
 cairo_surface_t *ui_icon(const char *name, int size);
 void ui_toast(const std::string &msg);
 std::string color_hex(uint32_t rgb);

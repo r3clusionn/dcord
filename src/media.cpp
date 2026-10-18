@@ -49,8 +49,10 @@ void pool_main()
 		{
 			std::unique_lock<std::mutex> lk(g_pool_mu);
 			g_pool_cv.wait(lk, [] { return !g_pool_q.empty(); });
-			f = std::move(g_pool_q.front());
-			g_pool_q.pop_front();
+			// Newest first: a channel renders top to bottom, and the bottom is what's on
+			// screen, so its avatars and images decode before the scrolled-off ones.
+			f = std::move(g_pool_q.back());
+			g_pool_q.pop_back();
 		}
 		f();
 	}
@@ -553,7 +555,8 @@ void media_init()
 {
 	mkdirs(cache_dir() + "/media");
 	av_log_set_level(AV_LOG_ERROR);
-	unsigned n = std::max(2u, std::min(4u, std::thread::hardware_concurrency() / 4));
+	// Idle threads cost only their stacks; a cold cache (first open) decodes dozens of avatars at once.
+	unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 3));
 	for (unsigned i = 0; i < n; i++) {
 		g_pool.emplace_back(pool_main);
 		g_pool.back().detach();

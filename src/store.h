@@ -190,6 +190,7 @@ struct Message {
 	bool forwarded = false;         // content comes from message_snapshots
 	std::string nonce;
 	enum State { Sent, Pending, Failed } state = Sent;
+	bool deleted = false;           // deleted on Discord; kept and shown, as Ripcord does
 	// Author shown for webhooks (they don't have a real user).
 	std::string webhook_name, webhook_avatar;
 	std::string call_info;          // text for call system messages
@@ -254,6 +255,7 @@ public:
 	MessagePtr add_message(MessagePtr m);
 	MessagePtr find_message(Snowflake channel_id, Snowflake id);
 	bool remove_message(Snowflake channel_id, Snowflake id);
+	bool mark_deleted(Snowflake channel_id, Snowflake id);  // keeps it, flagged
 	void trim_messages(Snowflake keep_channel);
 
 	const User *user(Snowflake id) const;

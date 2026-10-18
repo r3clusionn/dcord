@@ -1,6 +1,7 @@
 // A channel view: header, message log (one GtkTextView), composer.
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <set>
 
@@ -18,7 +19,7 @@ struct ChatView::Impl {
 	GtkTextView *view;
 	GtkTextBuffer *buf;
 	GtkWidget *typing_label;
-	GtkWidget *reply_bar, *reply_label;
+	GtkWidget *reply_bar, *reply_label, *reply_preview;
 	GtkWidget *attach_box;
 	GtkWidget *composer_scroll;
 	GtkTextView *composer;
@@ -27,9 +28,11 @@ struct ChatView::Impl {
 
 	struct Mark {
 		Snowflake id;
-		GtkTextMark *mark;
+		GtkTextMark *mark;   // where the message itself starts
+		GtkTextMark *begin;  // where its rendering starts (before its day/new dividers)
 	};
 	std::vector<Mark> marks;            // message start marks, ascending
+	size_t mark_insert_at = SIZE_MAX;   // render_message: where its Mark goes (else appended)
 	std::vector<GtkTextTag *> dyn_tags; // per-render tags to drop on clear
 	std::set<std::string> revealed;     // revealed spoilers "msgid:n"
 	Snowflake new_divider = 0;          // first unread message at open
@@ -66,6 +69,7 @@ struct ChatView::Impl {
 	void clear_buffer();
 	void render_all(bool keep_position);
 	void render_message(GtkTextIter *it, const Message &m, const Message *prev);
+	bool rerender_message(Snowflake id);  // in place; false: not shown, render_all instead
 	void render_spans(GtkTextIter *it, const Message &m, const std::vector<MdSpan> &spans, std::vector<GtkTextTag *> base,
 			  bool jumbo, std::function<void()> after_newline = nullptr);
 	void render_embed(GtkTextIter *it, const Message &m, const Embed &e, GtkTextTag *body);
@@ -78,6 +82,7 @@ struct ChatView::Impl {
 	GtkTextTag *tag(const char *name);
 	GtkTextTag *color_tag(uint32_t rgb);
 	GtkTextTag *data_tag(const char *key, const std::string &value);
+	GtkTextTag *avatar_rise_tag();
 
 	// history
 	void load_initial();
@@ -99,6 +104,14 @@ struct ChatView::Impl {
 
 	Snowflake message_at(GtkTextIter *it);
 	void message_menu(Snowflake id, GdkEvent *ev);
+
+	// Highlights: the message under the pointer, and the one being replied to,
+	// edited or right-clicked.
+	Snowflake hover_id = 0, sel_id = 0;
+	bool msg_range(Snowflake id, GtkTextIter *s, GtkTextIter *e);
+	void highlight(const char *tag_name, Snowflake &cur, Snowflake id);
+	void hover_message(Snowflake id) { if (id != hover_id) highlight("hover", hover_id, id); }  // per motion event
+	void select_message(Snowflake id) { highlight("selmsg", sel_id, id); }
 	bool on_click(GdkEventButton *ev);
 };
 
@@ -115,6 +128,21 @@ GtkTextTag *ChatView::Impl::color_tag(uint32_t rgb)
 	GtkTextTag *t = tag(name.c_str());
 	if (!t)
 		t = gtk_text_buffer_create_tag(buf, name.c_str(), "foreground", color_hex(rgb).c_str(), nullptr);
+	return t;
+}
+
+// An inline widget sits with its bottom on the text baseline, so the header avatar's centre
+// was above the name's. Lower it by the difference: avatar centre onto the line's centre.
+GtkTextTag *ChatView::Impl::avatar_rise_tag()
+{
+	PangoContext *pc = gtk_widget_get_pango_context(GTK_WIDGET(view));
+	PangoFontMetrics *fm = pango_context_get_metrics(pc, nullptr, nullptr);
+	int rise = -(S(22) * PANGO_SCALE / 2 - (pango_font_metrics_get_ascent(fm) - pango_font_metrics_get_descent(fm)) / 2);
+	pango_font_metrics_unref(fm);
+	GtkTextTag *t = tag("avatar-rise");
+	if (!t)
+		t = gtk_text_buffer_create_tag(buf, "avatar-rise", nullptr);
+	g_object_set(t, "rise", rise, nullptr);
 	return t;
 }
 
@@ -310,8 +338,22 @@ void ChatView::Impl::build()
 	gtk_text_buffer_create_tag(buf, "embed-title", "weight", PANGO_WEIGHT_BOLD, nullptr);
 	gtk_text_buffer_create_tag(buf, "edited", "scale", 0.7, "foreground", kDim, nullptr);
 	gtk_text_buffer_create_tag(buf, "bot", "scale", 0.7, "foreground", "#8c96ff", "weight", PANGO_WEIGHT_BOLD, nullptr);
+	// Deleted messages stay visible in red, as in Ripcord.
+	gtk_text_buffer_create_tag(buf, "deleted", "foreground", "#f0868a", nullptr);
+	gtk_text_buffer_create_tag(buf, "deletedmark", "scale", 0.7, "foreground", "#f23f43", nullptr);
+	// Message highlights at the lowest priorities, so mentions and code blocks keep
+	// their own backgrounds; selected above hover.
+	gtk_text_tag_set_priority(gtk_text_buffer_create_tag(buf, "hover", "paragraph-background", "#2e3035", nullptr), 0);
+	gtk_text_tag_set_priority(gtk_text_buffer_create_tag(buf, "selmsg", "paragraph-background", "#363a54", nullptr), 1);
 
-	gtk_widget_add_events(GTK_WIDGET(view), GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+	gtk_widget_add_events(GTK_WIDGET(view), GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK |
+			      GDK_LEAVE_NOTIFY_MASK);
+	g_signal_connect(view, "leave-notify-event", CB(+[](GtkWidget *, GdkEventCrossing *ev, gpointer p) -> gboolean {
+		// Into an avatar or image inside the view is still over the message.
+		if (ev->detail != GDK_NOTIFY_INFERIOR)
+			static_cast<Impl *>(p)->hover_message(0);
+		return FALSE;
+	}), this);
 	g_signal_connect(view, "button-release-event", CB(+[](GtkWidget *, GdkEventButton *ev, gpointer p) -> gboolean {
 		return static_cast<Impl *>(p)->on_click(ev);
 	}), this);
@@ -334,7 +376,8 @@ void ChatView::Impl::build()
 		int bx, by;
 		gtk_text_view_window_to_buffer_coords(d->view, GTK_TEXT_WINDOW_WIDGET, (int)ev->x, (int)ev->y, &bx, &by);
 		GtkTextIter it;
-		gtk_text_view_get_iter_at_location(d->view, &it, bx, by);
+		bool over = gtk_text_view_get_iter_at_location(d->view, &it, bx, by);
+		d->hover_message(over ? d->message_at(&it) : 0);
 		bool hand = false;
 		GSList *tags = gtk_text_iter_get_tags(&it);
 		for (GSList *l = tags; l; l = l->next) {
@@ -450,10 +493,19 @@ void ChatView::Impl::build()
 	// Reply / edit bar
 	reply_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, S(6));
 	gtk_style_context_add_class(gtk_widget_get_style_context(reply_bar), "reply-bar");
+	GtkWidget *texts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 	reply_label = gtk_label_new("");
 	gtk_label_set_xalign(GTK_LABEL(reply_label), 0);
 	gtk_label_set_ellipsize(GTK_LABEL(reply_label), PANGO_ELLIPSIZE_END);
-	gtk_box_pack_start(GTK_BOX(reply_bar), reply_label, TRUE, TRUE, 0);
+	gtk_box_pack_start(GTK_BOX(texts), reply_label, FALSE, FALSE, 0);
+	// The replied-to message, one line.
+	reply_preview = gtk_label_new("");
+	gtk_label_set_xalign(GTK_LABEL(reply_preview), 0);
+	gtk_label_set_ellipsize(GTK_LABEL(reply_preview), PANGO_ELLIPSIZE_END);
+	gtk_label_set_single_line_mode(GTK_LABEL(reply_preview), TRUE);
+	gtk_widget_set_no_show_all(reply_preview, TRUE);
+	gtk_box_pack_start(GTK_BOX(texts), reply_preview, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(reply_bar), texts, TRUE, TRUE, 0);
 	GtkWidget *ping = gtk_check_button_new_with_label("@mention");
 	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ping), TRUE);
 	g_object_set_data(G_OBJECT(reply_bar), "ping", ping);
@@ -465,6 +517,11 @@ void ChatView::Impl::build()
 	gtk_button_set_relief(GTK_BUTTON(x), GTK_RELIEF_NONE);
 	g_signal_connect(x, "clicked", CB(+[](GtkButton *, gpointer p) { static_cast<Impl *>(p)->cancel_reply_edit(); }), this);
 	gtk_box_pack_start(GTK_BOX(reply_bar), x, FALSE, FALSE, 0);
+	// The window's show_all skips a no_show_all bar's children, and show_all on the bar
+	// itself does nothing: show them once here, then only show/hide the bar.
+	gtk_widget_show_all(texts);
+	gtk_widget_show(ping);
+	gtk_widget_show(x);
 	gtk_widget_set_no_show_all(reply_bar, TRUE);
 	gtk_box_pack_start(GTK_BOX(root), reply_bar, FALSE, FALSE, 0);
 
@@ -605,8 +662,10 @@ void ChatView::Impl::build()
 
 void ChatView::Impl::clear_buffer()
 {
-	for (auto &mk : marks)
+	for (auto &mk : marks) {
 		gtk_text_buffer_delete_mark(buf, mk.mark);
+		gtk_text_buffer_delete_mark(buf, mk.begin);
+	}
 	marks.clear();
 	gtk_text_buffer_set_text(buf, "", 0);
 	GtkTextTagTable *tt = gtk_text_buffer_get_tag_table(buf);
@@ -978,7 +1037,9 @@ void ChatView::Impl::render_reactions(GtkTextIter *it, const Message &m, GtkText
 
 void ChatView::Impl::render_message(GtkTextIter *it, const Message &m, const Message *prev)
 {
-	bool first_in_buffer = gtk_text_iter_is_start(it) && gtk_text_iter_is_end(it);
+	// At the very start no blank line goes first (also when re-rendering the first message in place).
+	bool first_in_buffer = gtk_text_iter_is_start(it);
+	GtkTextMark *begin = gtk_text_buffer_create_mark(buf, nullptr, it, TRUE);
 	auto nl = [&]() {
 		if (!first_in_buffer)
 			insert(it, "\n", {});
@@ -995,7 +1056,10 @@ void ChatView::Impl::render_message(GtkTextIter *it, const Message &m, const Mes
 		divider_drawn = true;
 	}
 	GtkTextMark *mark = gtk_text_buffer_create_mark(buf, nullptr, it, TRUE);
-	marks.push_back({m.id, mark});
+	if (mark_insert_at < marks.size())
+		marks.insert(marks.begin() + mark_insert_at, Mark{m.id, mark, begin});
+	else
+		marks.push_back({m.id, mark, begin});
 
 	GtkTextTag *body = tag("body");
 	std::vector<GtkTextTag *> state_tags;
@@ -1069,6 +1133,9 @@ void ChatView::Impl::render_message(GtkTextIter *it, const Message &m, const Mes
 				ui_show_user_menu(gid, uid, gtk_get_current_event());
 			});
 			insert_widget(it, w);
+			GtkTextIter as = *it;
+			gtk_text_iter_backward_char(&as);
+			gtk_text_buffer_apply_tag(buf, avatar_rise_tag(), &as, it);
 			insert(it, "  ", {});
 		}
 		insert(it, author, name_tags());
@@ -1104,6 +1171,8 @@ void ChatView::Impl::render_message(GtkTextIter *it, const Message &m, const Mes
 	}
 	if (m.edited_ts)
 		insert(it, " (edited)", {body, tag("edited")});
+	if (m.deleted)
+		insert(it, " (deleted)", {body, tag("deletedmark")});
 	if (m.state == Message::Failed)
 		insert(it, "  (failed to send — right-click to retry)", {body, tag("failed"), tag("small")});
 
@@ -1155,7 +1224,61 @@ void ChatView::Impl::render_message(GtkTextIter *it, const Message &m, const Mes
 		gtk_text_buffer_get_iter_at_mark(buf, &ms, mark);
 		gtk_text_buffer_apply_tag(buf, tag("mentioned"), &ms, it);
 	}
+	if (m.deleted)
+		gtk_text_buffer_apply_tag(buf, tag("deleted"), &bsi, it);
 	gtk_text_buffer_delete_mark(buf, bs);
+}
+
+// Replaces one message's block, so an edit, embed, reaction or delete doesn't rebuild the
+// whole log and every image in it (Discord sends several updates while a post's
+// attachments and link embeds are processed).
+bool ChatView::Impl::rerender_message(Snowflake id)
+{
+	auto p = std::find_if(marks.begin(), marks.end(), [id](const Mark &mk) { return mk.id == id; });
+	auto cm = g_store.messages.find(self->cid_);
+	if (p == marks.end() || cm == g_store.messages.end())
+		return false;
+	auto &msgs = cm->second.msgs;
+	auto mi = std::find_if(msgs.begin(), msgs.end(), [id](const MessagePtr &x) { return x->id == id; });
+	if (mi == msgs.end())
+		return false;
+	const Message *prev = mi == msgs.begin() ? nullptr : (mi - 1)->get();
+	// The neighbours must be the ones rendered, or grouping and dividers would be off.
+	size_t idx = (size_t)(p - marks.begin());
+	if ((idx > 0) != (prev != nullptr) || (prev && marks[idx - 1].id != prev->id))
+		return false;
+	bool bottom = sticky_bottom || at_bottom();
+	GtkTextIter s, e;
+	gtk_text_buffer_get_iter_at_mark(buf, &s, p->begin);
+	bool has_next = idx + 1 < marks.size();
+	if (has_next)
+		gtk_text_buffer_get_iter_at_mark(buf, &e, marks[idx + 1].begin);
+	else
+		gtk_text_buffer_get_end_iter(buf, &e);
+	gtk_text_buffer_delete(buf, &s, &e);
+	gtk_text_buffer_delete_mark(buf, p->mark);
+	gtk_text_buffer_delete_mark(buf, p->begin);
+	marks.erase(p);
+	// The next block's begin now sits where the new text goes and would stay in front of
+	// it (left gravity): put it back after the re-rendered message.
+	if (has_next)
+		gtk_text_buffer_delete_mark(buf, marks[idx].begin);
+	if (new_divider == id)
+		divider_drawn = false;
+	mark_insert_at = idx;
+	render_message(&s, **mi, prev);
+	mark_insert_at = SIZE_MAX;
+	if (has_next)
+		marks[idx + 1].begin = gtk_text_buffer_create_mark(buf, nullptr, &s, TRUE);
+	if (hover_id == id)
+		highlight("hover", hover_id, id);
+	if (sel_id == id)
+		highlight("selmsg", sel_id, id);
+	if (bottom) {
+		sticky_bottom = true;
+		scroll_to_bottom();
+	}
+	return true;
 }
 
 void ChatView::Impl::render_all(bool keep_position)
@@ -1210,6 +1333,10 @@ void ChatView::Impl::render_all(bool keep_position)
 		render_message(&end, *m, prev);
 		prev = m.get();
 	}
+	if (hover_id)
+		highlight("hover", hover_id, hover_id);
+	if (sel_id)
+		highlight("selmsg", sel_id, sel_id);
 	if (bottom) {
 		sticky_bottom = true;
 		scroll_to_bottom();
@@ -1648,9 +1775,10 @@ void ChatView::Impl::start_edit(Snowflake id)
 	GtkTextBuffer *b = gtk_text_view_get_buffer(composer);
 	gtk_text_buffer_set_text(b, m->content.c_str(), -1);
 	gtk_label_set_markup(GTK_LABEL(reply_label), "<b>Editing message</b> — Enter to save, Esc to cancel");
+	gtk_widget_hide(reply_preview);
 	gtk_widget_hide((GtkWidget *)g_object_get_data(G_OBJECT(reply_bar), "ping"));
-	gtk_widget_show_all(reply_bar);
-	gtk_widget_hide((GtkWidget *)g_object_get_data(G_OBJECT(reply_bar), "ping"));
+	gtk_widget_show(reply_bar);
+	select_message(id);
 	gtk_widget_grab_focus(GTK_WIDGET(composer));
 }
 
@@ -1663,7 +1791,20 @@ void ChatView::Impl::set_reply(Snowflake id)
 	reply_to = id;
 	std::string t = "Replying to <b>" + markup_escape(g_store.display_name(m->guild_id, m->author_id)) + "</b>";
 	gtk_label_set_markup(GTK_LABEL(reply_label), t.c_str());
-	gtk_widget_show_all(reply_bar);
+	std::string snip = m->content;
+	for (char &ch : snip)
+		if (ch == '\n' || ch == '\r' || ch == '\t')
+			ch = ' ';
+	if (snip.size() > 300)
+		snip.resize(300);  // the label ellipsizes; this only bounds the work
+	if (snip.empty())
+		snip = !m->attachments.empty() ? "[attachment]" : !m->embeds.empty() ? "[embed]" : !m->stickers.empty() ? "[sticker]" : "";
+	std::string pm = "<span size='small' foreground='" + std::string(kDim) + "'>" + markup_escape(snip) + "</span>";
+	gtk_label_set_markup(GTK_LABEL(reply_preview), pm.c_str());
+	gtk_widget_set_visible(reply_preview, !snip.empty());
+	gtk_widget_show((GtkWidget *)g_object_get_data(G_OBJECT(reply_bar), "ping"));
+	gtk_widget_show(reply_bar);
+	select_message(id);
 	gtk_widget_grab_focus(GTK_WIDGET(composer));
 }
 
@@ -1674,6 +1815,7 @@ void ChatView::Impl::cancel_reply_edit()
 	editing = 0;
 	reply_to = 0;
 	gtk_widget_hide(reply_bar);
+	select_message(0);
 }
 
 bool ChatView::Impl::paste_attachments()
@@ -1862,6 +2004,36 @@ Snowflake ChatView::Impl::message_at(GtkTextIter *it)
 	return found;
 }
 
+// A message's text: from its mark to the next one, without the next message's day
+// divider or "new messages" line.
+bool ChatView::Impl::msg_range(Snowflake id, GtkTextIter *s, GtkTextIter *e)
+{
+	auto p = std::find_if(marks.begin(), marks.end(), [id](const Mark &m) { return m.id == id; });
+	if (p == marks.end())
+		return false;
+	gtk_text_buffer_get_iter_at_mark(buf, s, p->mark);
+	if (p + 1 == marks.end()) {
+		gtk_text_buffer_get_end_iter(buf, e);
+		return true;
+	}
+	gtk_text_buffer_get_iter_at_mark(buf, e, (p + 1)->mark);
+	GtkTextIter ls = *e;
+	while (gtk_text_iter_backward_line(&ls) && gtk_text_iter_compare(&ls, s) > 0 &&
+	       (gtk_text_iter_has_tag(&ls, tag("divider")) || gtk_text_iter_has_tag(&ls, tag("newdiv"))))
+		*e = ls;
+	return true;
+}
+
+void ChatView::Impl::highlight(const char *tag_name, Snowflake &cur, Snowflake id)
+{
+	GtkTextIter s, e;
+	if (cur && cur != id && msg_range(cur, &s, &e))
+		gtk_text_buffer_remove_tag_by_name(buf, tag_name, &s, &e);
+	cur = id;
+	if (id && msg_range(id, &s, &e))
+		gtk_text_buffer_apply_tag_by_name(buf, tag_name, &s, &e);
+}
+
 static void copy_text(const std::string &s)
 {
 	gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), s.c_str(), -1);
@@ -1873,6 +2045,14 @@ void ChatView::Impl::message_menu(Snowflake id, GdkEvent *ev)
 	if (!m)
 		return;
 	GtkWidget *menu = gtk_menu_new();
+	select_message(id);
+	struct Sel { Impl *d; std::shared_ptr<bool> alive; };
+	g_signal_connect_data(menu, "deactivate", CB(+[](GtkMenuShell *, gpointer p) {
+		Sel *s = static_cast<Sel *>(p);
+		// Runs before a chosen item; Reply/Edit then select their message again.
+		if (*s->alive)
+			s->d->select_message(s->d->reply_to ? s->d->reply_to : s->d->editing);
+	}), new Sel{this, alive}, [](gpointer p, GClosure *) { delete static_cast<Sel *>(p); }, (GConnectFlags)0);
 	auto add = [&](const char *label, std::function<void()> fn) {
 		GtkWidget *it = gtk_menu_item_new_with_label(label);
 		auto *f = new std::function<void()>(std::move(fn));
@@ -1897,6 +2077,18 @@ void ChatView::Impl::message_menu(Snowflake id, GdkEvent *ev)
 			send();
 		});
 		add("Discard", [this, a, m, cid]() {
+			g_store.remove_message(cid, m->id);
+			if (*a)
+				render_all(true);
+		});
+		gtk_widget_show_all(menu);
+		gtk_menu_popup_at_pointer(GTK_MENU(menu), ev);
+		return;
+	}
+	if (m->deleted) {
+		// Gone on Discord: nothing to reply to, edit or delete.
+		add("Copy text", [m]() { copy_text(m->content); });
+		add("Remove from view", [this, a, m, cid]() {
 			g_store.remove_message(cid, m->id);
 			if (*a)
 				render_all(true);
@@ -1936,11 +2128,12 @@ void ChatView::Impl::message_menu(Snowflake id, GdkEvent *ev)
 	if (!m->guild_id || mine || (perms & perm::MANAGE_MESSAGES))
 		if (mine || (perms & perm::MANAGE_MESSAGES))
 			add("Delete", [cid, id]() {
-				GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(g_ui.window), GTK_DIALOG_MODAL,
-					GTK_MESSAGE_QUESTION, GTK_BUTTONS_OK_CANCEL, "Delete this message?");
-				if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_OK)
-					api_delete_message(cid, id, nullptr);
-				gtk_widget_destroy(dlg);
+				// No confirmation, on purpose. Deleted messages stay visible in red
+				// (Ripcord style), except ones deleted from here: those go away.
+				api_delete_message(cid, id, [cid, id](ApiResult &r) {
+					if (r.ok() && g_store.remove_message(cid, id))
+						ui_message_deleted(cid, id);
+				});
 			});
 	gtk_widget_show_all(menu);
 	gtk_menu_popup_at_pointer(GTK_MENU(menu), ev);
@@ -2110,12 +2303,14 @@ void ChatView::on_message_updated(const MessagePtr &m)
 {
 	if (m->channel_id != cid_)
 		return;
-	d->render_all(true);
+	if (!d->rerender_message(m->id))
+		d->render_all(true);
 }
 
-void ChatView::on_message_deleted(Snowflake)
+void ChatView::on_message_deleted(Snowflake id)
 {
-	d->render_all(true);
+	if (!d->rerender_message(id))
+		d->render_all(true);
 }
 
 void ChatView::on_members_changed()
