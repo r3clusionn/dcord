@@ -5,13 +5,18 @@ project('dcord', ['c', 'cpp'],
 
 subdir('third_party')
 
+# Opus is built from source and linked in statically (subprojects/opus.wrap, hash-pinned),
+# so dcord needs no system libopus.
+opus_dep = subproject('opus', default_options: ['default_library=static', 'tests=disabled',
+  'docs=disabled', 'extra-programs=disabled', 'hardening=false']).get_variable('opus_dep')
+
 gtk_dep = dependency('gtk+-3.0')
 deps = [
   gtk_dep,
   dependency('libcurl'),
   dependency('zlib'),
   dependency('libcrypto'),
-  dependency('opus'),
+  opus_dep,
   dependency('libpipewire-0.3'),
   dependency('libavformat'),
   dependency('libavcodec'),

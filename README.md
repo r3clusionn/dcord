@@ -31,7 +31,7 @@ A lightweight Discord client for Linux in the spirit of Ripcord: one dense windo
 
 ## How to install
 
-Requires gcc with C++20, meson, ninja, pkgconf, GTK 3, libcurl with WebSocket support (curl 8.11 or newer), OpenSSL 3, zlib, Opus, PipeWire, ffmpeg (libavformat, libavcodec, libswscale), libX11 and libXi. Linux with X11 only. libdave, mlspp, nlohmann/json and qrcodegen are included in `third_party/`.
+Requires gcc with C++20, meson, ninja, pkgconf, GTK 3, libcurl with WebSocket support (curl 8.11 or newer), OpenSSL 3, zlib, PipeWire, ffmpeg (libavformat, libavcodec, libswscale), libX11 and libXi. Linux with X11 only. libdave, mlspp, nlohmann/json and qrcodegen are included in `third_party/`. Opus 1.5.2 is built from source and linked in statically: `meson setup` downloads it once (`subprojects/opus.wrap`, checked against a pinned SHA-256), so no system libopus is needed.
 
 ```sh
 git clone https://github.com/r3clusionn/dcord
